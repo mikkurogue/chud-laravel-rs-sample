@@ -51,7 +51,7 @@ async fn a_single_chud_is_shown(app: Application) {
 
     let id = response.json()["id"].as_i64().expect("the chud has an id");
 
-    app.get(&format!("/api/chuds/{id}"))
+    app.get(format!("/api/chuds/{id}"))
         .await
         .assert_ok()
         .assert_json(json!({ "id": id, "name": "Mikku" }));
