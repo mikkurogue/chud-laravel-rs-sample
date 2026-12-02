@@ -1,4 +1,4 @@
-use laravel::{Result, db, model::create, prelude::*};
+use laravel::{Result, model::create, prelude::*};
 use serde::Deserialize;
 
 use crate::models::Chud;
