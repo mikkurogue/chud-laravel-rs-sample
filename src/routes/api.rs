@@ -1,7 +1,8 @@
+use laravel::http::middleware::LimitUploads;
 use laravel::prelude::*;
 use serde_json::json;
 
-use crate::http::handlers::chuds;
+use crate::http::handlers::{chuds, upload};
 
 pub fn routes(route: &mut Router) {
     route.get("/version", async || Json(json!({ "laravel": laravel::VERSION })));
@@ -9,5 +10,11 @@ pub fn routes(route: &mut Router) {
         route.get("/", chuds::index);
         route.post("/", chuds::store);
         route.get("/{chud}", chuds::show);
+    });
+
+    route.prefix("/upload").group(|route| {
+        route
+            .post("/{contract_id}", upload::store)
+            .middleware(LimitUploads::none());
     });
 }
