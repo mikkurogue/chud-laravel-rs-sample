@@ -95,11 +95,27 @@ impl Blobs {
     pub async fn begin(&self, path: &str, content_type: Option<&str>) -> laravel::Result<BlockStager> {
         self.ensure_container().await?;
 
+        Ok(BlockStager {
+            path: format!("{}/{}", self.container, path),
+            blob: path.to_owned(),
+            content_type: content_type.map(str::to_owned),
+            blocks: Arc::new(self.client_for(path)?.block_blob_client()),
+            buffer: BytesMut::with_capacity(BLOCK_SIZE),
+            block_id: 0,
+            staged: Vec::new(),
+            in_flight: VecDeque::new(),
+            total: 0,
+            completed: false,
+        })
+    }
+
+    /// A blob client for `path`, carrying the shared-key policy.
+    pub fn client_for(&self, path: &str) -> laravel::Result<BlobClient> {
         let container_url = self.client.blob_container_client(&self.container).url().clone();
         let mut blob_url = container_url;
         blob_url.set_path(&format!("{}/{}", blob_url.path().trim_end_matches('/'), path));
 
-        let blob = BlobClient::new(
+        BlobClient::new(
             blob_url,
             None,
             Some(BlobClientOptions {
@@ -110,19 +126,14 @@ impl Blobs {
                 ..Default::default()
             }),
         )
-        .map_err(upstream)?;
+        .map_err(upstream)
+    }
 
-        Ok(BlockStager {
-            path: format!("{}/{}", self.container, path),
-            content_type: content_type.map(str::to_owned),
-            blocks: Arc::new(blob.block_blob_client()),
-            buffer: BytesMut::with_capacity(BLOCK_SIZE),
-            block_id: 0,
-            staged: Vec::new(),
-            in_flight: VecDeque::new(),
-            total: 0,
-            completed: false,
-        })
+    /// Whether a committed blob exists at `path`.
+    pub async fn blob_exists(&self, path: &str) -> laravel::Result<bool> {
+        let client = self.client_for(path)?;
+
+        client.exists().await.map_err(upstream)
     }
 }
 
@@ -142,7 +153,10 @@ type Pending = Pin<Box<dyn Future<Output = laravel::Result<()>> + Send>>;
 /// [`finish`](Self::finish). Memory stays bounded by `BLOCK_SIZE` per staged block plus
 /// `CONCURRENCY` in-flight uploads, whatever the upload's size.
 pub struct BlockStager {
+    /// `{container}/{path}`, for logs.
     path: String,
+    /// The path inside the container, what readers use.
+    blob: String,
     content_type: Option<String>,
     blocks: Arc<azure_storage_blob::clients::BlockBlobClient>,
     buffer: BytesMut,
@@ -218,7 +232,7 @@ impl BlockStager {
         self.completed = true;
 
         Ok(Upload {
-            path: self.path.clone(),
+            path: self.blob.clone(),
             bytes: self.total,
             blocks: self.block_id,
         })
