@@ -3119,9 +3119,9 @@ dependencies = [
 
 [[package]]
 name = "libxcsv"
-version = "0.2.1"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0aa76596b6c70fe3d59eccb81626de26acba808e3654a54b48b9dbd79eb62654"
+checksum = "8b65ef30281e66eaa487ca36abc7d440c23b8ec0979f00cfbe363fb0f283d40a"
 dependencies = [
  "anyhow",
  "chrono",

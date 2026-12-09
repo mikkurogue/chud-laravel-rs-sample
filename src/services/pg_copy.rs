@@ -3,7 +3,8 @@
 //!
 //! Memory profile: one blob range buffer, one CSV record, one encode buffer,
 //! one COPY flush buffer, one 256 KiB conversion chunk, one 256 KiB staged
-//! block. Every hand-off is a bounded channel, so a slow stage back-pressures
+//! block, and for xlsx a 4-byte offset per shared string (the strings
+//! themselves are spilled to a temp file). Every hand-off is a bounded channel, so a slow stage back-pressures
 //! the previous one instead of growing memory; nothing accumulates.
 //!
 //! The xlsx path exists because `libxcsv` needs a `Read + Seek` input (the ZIP
@@ -65,6 +66,10 @@ pub struct Config {
     pub file_type: FileType,
     /// Worksheet to convert, xlsx only.
     pub sheet_index: usize,
+    /// How libxcsv resolves the xlsx shared-string table. `Streaming` spills
+    /// it to a temp file and keeps only a 4-byte offset per string in memory,
+    /// so a huge string table can't blow up RSS.
+    pub shared_strings: libxcsv::SharedStringsMode,
     /// Emit a progress event every N rows processed.
     pub report_every: u64,
     /// Abort when a single csv record exceeds this size in bytes, to prevent
@@ -81,6 +86,7 @@ impl Config {
             blob,
             file_type,
             sheet_index: 0,
+            shared_strings: libxcsv::SharedStringsMode::Streaming,
             report_every: 10_000,
             max_record_bytes: 16 * 1024 * 1024,
             chunk_bytes: blob_reader::CHUNK_BYTES,
@@ -302,12 +308,14 @@ async fn spawn_conversion(
     // Conversion: blocking libxcsv export into the bounded channel.
     let reader_handle = Handle::current();
     let sheet_index = config.sheet_index;
+    let shared_strings = config.shared_strings;
     let converter = tokio::task::spawn_blocking(move || {
         let writer = ChannelWriter::new(conversion_tx.clone());
         let result = libxcsv::Workbook::open_with(
             source.reader(reader_handle),
             libxcsv::Options {
                 delimiter,
+                shared_strings,
                 ..Default::default()
             },
         )
