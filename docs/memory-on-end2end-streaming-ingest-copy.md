@@ -1,470 +1,282 @@
-# Memory & throughput profile: end-to-end streaming ingest (azure → csv/xlsx → COPY)
+# Memory & throughput: end-to-end streaming ingest (azure → csv/xlsx → COPY)
 
-The full ingest path: a multipart upload streams into blob storage, then a background worker
-streams the blob back — converting xlsx to CSV on the way through `libxcsv` — parses it, maps
-columns against a job payload, and `COPY FROM STDIN`s the rows into PostgreSQL, all without ever
-holding a whole file, a whole worksheet, or a whole result set in memory. This doc measures how
-much memory that totality actually costs, and why.
+An upload streams into blob storage. A background worker then streams it back, converts xlsx to
+CSV on the way through `libxcsv`, maps columns against a job payload, and `COPY FROM STDIN`s the
+rows into PostgreSQL. At no point does it hold a whole file, worksheet or result set in memory.
+This doc measures what that costs.
 
-Companion to [the upload doc](memory-on-end2end-streaming-upload-to-azure-store.md), which covers
-the upload half (`POST /api/upload/{contract_id}`) in detail; that path is unchanged.
+The upload half (`POST /api/upload/{contract_id}`) has its own doc:
+[memory-on-end2end-streaming-upload-to-azure-store.md](memory-on-end2end-streaming-upload-to-azure-store.md).
+
+## TL;DR
+
+- **An ingest peaks at 105–125 MiB of process RSS**, framework, allocator, Postgres client and
+  Azurite traffic included. File size barely moves it: 100 KiB and 146 MiB csv files differ by
+  allocator retention, not buffering.
+- **xlsx with `SharedStringsMode::Streaming` (the default) peaks below ingesting the same data as
+  csv**: 105 vs 124 MiB for a workbook with 200 MB of unique strings. `InMemory` costs ~194 MiB
+  more on that workbook.
+- **Streaming costs no time for strided string access; random refs to tiny strings cost ~2x in
+  conversion.** That cost shows up end to end only when conversion dominates the ingest.
+- **The spill file must not live on `tmpfs`.** If it does, the strings are still in RAM, just not
+  counted in the process RSS. `/tmp` is `tmpfs` on the bench machine, so these runs show the RSS
+  saving, not a RAM saving. See [The spill file and tmpfs](#the-spill-file-and-tmpfs).
 
 ## The pipeline
 
 ```
-upload:   multipart ──256 KiB blocks──▶ azure (raw file)            [already existed]
+upload:   multipart ──256 KiB blocks──▶ azure (raw file)
 
 ingest:   azure range-GETs (256 KiB window, seek = jump to a range)
             │
             ├─ csv ────────────────▶ pump thread ──┐
             │                                      │  chunk channel (cap 1)
-            └─ xlsx ─▶ libxcsv (spawn_blocking) ───┤   one chunk in flight
-                       Read+Seek over ranges       │
-                       tee: stage chunk to azure   ▼
-                            AND feed parser    blocking csv parser (spawn_blocking)
-                                                   │ record channel (cap 64)
-                                                   ▼
-                                               map headers → encode COPY text
+            └─ xlsx ─▶ libxcsv (spawn_blocking) ───┤
+                       │  shared strings:          │
+                       │   Streaming: temp file    │
+                       │     + 4 B/string index    ▼
+                       │   InMemory: whole table  blocking csv parser (spawn_blocking)
+                       │                           │ record channel (cap 64)
+                       └─ tee: stage {name}.csv    ▼
+                              ──▶ azure        map headers → encode COPY text
                                                    │ 256 KiB flush buffer
                                                    ▼
                                                COPY chuds (...) FROM STDIN
                                                (one transaction, commit at the end)
 ```
 
-The xlsx path exists because `libxcsv` needs `Read + Seek` (the ZIP central directory sits at the
-end of the file) and an HTTP body can't be seeked. The raw workbook is committed to blob storage
-first, then re-read through range GETs, which *are* seekable. The conversion output is **teed**:
-every CSV chunk is staged into a `{name}.csv` blob *and* handed to the parser in the same pass,
-so the converted CSV lands in blob storage without a second conversion pass.
-
-Where the new code lives:
+- **xlsx goes through blob storage first.** `libxcsv` needs `Read + Seek` because the ZIP central
+  directory is at the end of the file, and an HTTP body can't seek. The raw workbook is committed,
+  then re-read through range GETs, which can.
+- **The conversion is teed.** Every CSV chunk is staged into a `{name}.csv` blob *and* handed to
+  the parser in the same pass, so the converted CSV lands in storage without a second conversion.
+- **Shared strings stream by default.** Most real workbooks keep text cells in one table
+  (`xl/sharedStrings.xml`). libxcsv 0.3.0's `Streaming` mode decodes it once into a
+  self-deleting temp file and keeps only a 4-byte offset per string in memory; lookups read from
+  the file through a 16 KiB read-ahead window. Set in `pg_copy::Config::defaults`
+  (`shared_strings`). `InMemory` loads the whole table, as libxcsv did before 0.3.0.
 
 | Piece | Location |
 | --- | --- |
-| CSV parse (port of ingestr's parser) | `src/services/csv_reader.rs` |
+| CSV parse | `src/services/csv_reader.rs` |
 | Header/column mapping + COPY SQL | `src/services/mapping.rs` |
 | Row → COPY text encoding | `src/services/transform.rs` |
-| Seekable Azure blob reader (`Read + Seek`) | `src/services/blob_reader.rs` |
-| Pipeline orchestration + COPY | `src/services/pg_copy.rs` |
-| Background worker + pollable status | `src/services/ingest.rs` |
+| Seekable blob reader (`Read + Seek`) | `src/services/blob_reader.rs` |
+| Orchestration + COPY | `src/services/pg_copy.rs` |
+| Background worker + status | `src/services/ingest.rs` |
 | Endpoints | `POST /api/ingest`, `GET /api/ingest/{id}` (`src/http/handlers/ingest.rs`) |
 | End-to-end tests | `tests/ingest.rs` (Azurite + real Postgres) |
 
-## What bounds memory at every stage
+## What bounds memory
 
-Nothing in the pipeline accumulates. Each hand-off is a bounded channel or a fixed buffer:
+Nothing accumulates. Every hand-off is a bounded channel or a fixed buffer:
 
 | Stage | Bound |
 | --- | --- |
-| Upload → azure | 256 KiB block buffer + 2 blocks in flight (upload doc) |
-| Blob read-back | one 256 KiB range buffer per `BlobReader` (`chunk_bytes`) |
-| Source → parser | chunk channel **cap 1** — the parser takes each chunk before the next is produced |
+| Upload → azure | 256 KiB block buffer + 2 blocks in flight |
+| Blob read-back | one 256 KiB range buffer per `BlobReader` |
+| Source → parser | chunk channel, **cap 1** |
 | libxcsv internals | ~3 × 256 KiB (zip read, xml scratch, csv writer) |
-| libxcsv shared strings | 4 bytes per unique string + a 16 KiB read window; the strings themselves are spilled to a temp file (`SharedStringsMode::Streaming`, see [below](#shared-strings-in-memory-vs-streaming-libxcsv-030)) |
-| Conversion → tee | conversion channel **cap 2** + one 256 KiB `ChannelWriter` chunk |
-| Tee → azure | staged block buffer 256 KiB + 2 blocks in flight |
-| Parser → COPY | record channel **cap 64** + 256 KiB COPY flush buffer + 8 KiB row buffer |
-| Event tail (status polls) | capped at 128 KiB of NDJSON, line-aligned |
+| libxcsv shared strings (`Streaming`) | 4 bytes per unique string + 16 KiB read window; strings in a temp file |
+| Conversion → tee | conversion channel **cap 2** + one 256 KiB chunk |
+| Tee → azure | 256 KiB staged block + 2 blocks in flight |
+| Parser → COPY | record channel **cap 64** + 256 KiB flush buffer + 8 KiB row buffer |
+| Status event tail | 128 KiB of NDJSON |
 
-The two channels are what keep the pipeline honest: when Postgres slows down, the record channel
-fills, the parser blocks, the chunk channel fills, the pump (or the conversion) blocks — the HTTP
-upload slows instead of memory growing. `drive` resolves the header mapping *before* opening the
-database, so a bad job fails before any side effects, and the COPY runs inside one transaction:
-any error aborts the COPY and rolls everything back.
-
-## How the numbers were measured
-
-- Release build (`cargo build --release`), server standalone (`target/release/laravel-rs`),
-  mimalloc allocator, default tuning unless noted.
-- Postgres: the k3s cluster over LAN (`192.168.1.107:5432`); Azurite on loopback.
-- Payloads: `big.csv` — 146,234,987 bytes, 3,500,000 rows; `big.xlsx` — 6,451,396 bytes,
-  300,000 rows, one sheet, inline strings.
-- RSS sampled every 100 ms externally (`ps -o rss=`) while a phase ran, plus the process's own
-  `VmHWM` (the `peak_rss_kib` the pipeline reports in its `completed` event). Server restarted
-  between phases to reset the high-water mark. The two agreed exactly in every phase.
-- Integrity: rows counted in `chuds` by name prefix and compared against the exact expected count.
-
-## Which strategy was used where
-
-This doc holds two measurement sets on different machines. Every table below says which path it
-measured and, for xlsx, which libxcsv version and shared-string strategy.
-
-| Measurement set | Section | Machine and services | libxcsv | Shared-string strategy |
-| --- | --- | --- | --- | --- |
-| Original pipeline profile | [Results](#results) | Linux; Azurite on loopback; Postgres over LAN | 0.2.1 | `InMemory` (the only option in 0.2.1). Never exercised: `big.xlsx` uses inline strings, so it has no shared-string table. The csv rows don't use libxcsv at all. |
-| Full process, csv vs xlsx (canonical) | [Full process](#results-full-process-csv-vs-xlsx-inmemory-vs-xlsx-streaming) | Apple M3 Pro, macOS; Azurite + Postgres in local k3s via `kubectl port-forward` | 0.3.0 | csv baseline (no libxcsv), `InMemory` and `Streaming` on the same data |
-| Full process, first batch | [Raw runs](#raw-runs) | same as above | 0.3.0 | `InMemory` and `Streaming` (no csv baseline, no per-phase peaks) |
-| Conversion alone | [libxcsv alone](#results-libxcsv-conversion-alone) | Apple M3 Pro, macOS; no services | 0.3.0 | `InMemory` and `Streaming` via `bench_convert [--stream]` |
-
-What ships: `pg_copy::Config::defaults` sets `shared_strings: SharedStringsMode::Streaming`.
+When Postgres slows down, the record channel fills, the parser blocks, the chunk channel fills and
+the pump or conversion blocks. The read from blob storage slows instead of memory growing. The
+header mapping is resolved before the database is opened, so a bad job fails without side
+effects, and the COPY runs in one transaction: any error rolls everything back.
 
 ## Results
 
-Original pipeline profile: Linux, libxcsv 0.2.1. See [How the numbers were measured](#how-the-numbers-were-measured).
+### Setup
 
-| Phase | Path / strategy | RSS | Throughput |
-| --- | --- | --- | --- |
-| Release startup / idle | — | 47,832 KiB (46.7 MiB) | — |
-| Upload 146 MiB csv → azure | csv (no libxcsv) | **83,544 KiB (81.6 MiB)** | 36.1 MiB/s (3.9 s) |
-| Ingest csv (146 MiB, 3.5M rows) | csv (no libxcsv) | **139,704 KiB (136.4 MiB)** | **~769k rows/s** (4.6 s, ~30 MiB/s) |
-| Ingest again on the same server | csv (no libxcsv) | 146,384 KiB (+4.7% — plateau, no slope) | ~804k rows/s (4.3 s) |
-| Ingest a 100 KiB csv (2,395 rows) | csv (no libxcsv) | 68,572 KiB (67.0 MiB) | — |
-| Ingest with `MIMALLOC_PURGE_DELAY=0` | csv (no libxcsv) | **119,144 KiB (116.4 MiB)** | ~804k rows/s |
-| xlsx end-to-end (upload + convert + tee + COPY, 300k rows) | xlsx, libxcsv 0.2.1 `InMemory`; inline strings, so no shared-string table | **101,288 KiB (98.9 MiB)** | ~557k rows/s (0.5 s); 6.27 MB csv teed to the second blob |
-| ~1 min idle after a big ingest | csv (no libxcsv) | 111,176 KiB, still decaying | — |
+- CachyOS Linux, release build, mimalloc, libxcsv 0.3.0. Azurite and Postgres run in the local
+  k3s cluster (`development` namespace) on the same machine, reached over loopback through their
+  LoadBalancer services (Azurite `:9991`, Postgres `:5432`).
+- Generated workbooks (libxcsv's `gen_xlsx`), each in a strided and a `--random-refs` variant.
+  Random refs reference strings in pseudo-random order: the worst case for on-demand lookups.
 
-Integrity: across all measurement runs, `chuds` accumulated exactly
-`3,500,000 × 7 + 2,395 + 300,000 = 24,802,395` probe rows — every row the parser emitted was
-copied, none twice. (Test data deleted afterwards.)
+  | Profile | Shared strings | Sheet | `.xlsx` | As `.csv` |
+  | --- | --- | --- | --- | --- |
+  | strings-heavy | 200,000 × 1 KiB (~200 MB) | 50,000 rows × 4 cols, half strings | 2.3 MB (random refs 2.5 MB) | 102.9 MB |
+  | many-small | 1,000,000 × 24 B | 200,000 rows × 8 cols, all strings | 9.0 MB (random refs 14.1 MB) | 35.2 MB |
+
+- Three paths per workbook, all ingesting the same rows: **csv** (the workbook's own converted
+  CSV; no libxcsv, no tee), **xlsx `InMemory`** and **xlsx `Streaming`** (two binaries that differ
+  only in the `shared_strings` default).
+- Each run starts a fresh server, waits 0.5 s, reads idle RSS, then samples `VmRSS` every 100 ms.
+  RSS below is the run peak (upload + conversion + tee + parse + COPY). It matched the server's
+  own `peak_rss_kib` (`VmHWM`) within 1%.
+- Medians of three runs. Every run copied exactly the expected rows into `chuds`; bench rows were
+  deleted afterwards. `chuds.name` is `varchar(255)`, so strings-heavy maps a numeric column into
+  it. The conversion still resolves and tees every 1 KiB string.
+
+### Full pipeline
+
+| Phase | RSS | Throughput |
+| --- | --- | --- |
+| Release startup / idle | 37,600 KiB (36.7 MiB) | — |
+| Upload 102.9 MB csv → azure | 69,920 KiB (68.3 MiB) | 38.6 MiB/s (2.54 s) |
+| Upload 35.2 MB csv → azure | 71,296 KiB (69.6 MiB) | 36.8 MiB/s (0.91 s) |
+| **strings-heavy**: csv | 127,224 KiB (124.2 MiB) | ~61.5k rows/s (0.81 s) |
+| strings-heavy: xlsx `InMemory` | 306,232 KiB (299.1 MiB) | ~19.4k rows/s (2.58 s) |
+| strings-heavy: xlsx `Streaming` | **107,824 KiB (105.3 MiB)** | ~18.7k rows/s (2.68 s) |
+| strings-heavy, random refs: csv | 130,408 KiB (127.4 MiB) | ~65.7k rows/s (0.76 s) |
+| strings-heavy, random refs: xlsx `InMemory` | 307,528 KiB (300.3 MiB) | ~19.0k rows/s (2.63 s) |
+| strings-heavy, random refs: xlsx `Streaming` | **105,728 KiB (103.3 MiB)** | ~18.6k rows/s (2.68 s) |
+| **many-small**: csv | 123,676 KiB (120.8 MiB) | ~654k rows/s (0.31 s) |
+| many-small: xlsx `InMemory` | 165,780 KiB (161.9 MiB) | ~146k rows/s (1.37 s) |
+| many-small: xlsx `Streaming` | **113,552 KiB (110.9 MiB)** | ~146k rows/s (1.37 s) |
+| many-small, random refs: csv | 119,900 KiB (117.1 MiB) | ~656k rows/s (0.31 s) |
+| many-small, random refs: xlsx `InMemory` | 167,548 KiB (163.6 MiB) | ~120k rows/s (1.67 s) |
+| many-small, random refs: xlsx `Streaming` | **112,340 KiB (109.7 MiB)** | ~59k rows/s (3.39 s) |
+
+Rows/s is ingest only (`POST /api/ingest` to `completed`). xlsx uploads (0.08–0.34 s) are too
+short for the 100 ms sampler to catch a peak, so they have no row of their own; their run peaks
+include them.
+
+### Conversion alone
+
+The same workbooks through libxcsv's `bench_convert` example: conversion only, output discarded,
+no network. Peak RSS of the process.
+
+| Phase | RSS | Throughput |
+| --- | --- | --- |
+| strings-heavy: `InMemory` | 211,508 KiB (206.6 MiB) | ~152k rows/s (0.33 s) |
+| strings-heavy: `Streaming` | **12,568 KiB (12.3 MiB)** | ~122k rows/s (0.41 s) |
+| strings-heavy, random refs: `InMemory` | 212,392 KiB (207.4 MiB) | ~152k rows/s (0.33 s) |
+| strings-heavy, random refs: `Streaming` | **12,812 KiB (12.5 MiB)** | ~122k rows/s (0.41 s) |
+| many-small: `InMemory` | 58,548 KiB (57.2 MiB) | ~153k rows/s (1.31 s) |
+| many-small: `Streaming` | **12,568 KiB (12.3 MiB)** | ~171k rows/s (1.17 s) |
+| many-small, random refs: `InMemory` | 58,748 KiB (57.4 MiB) | ~132k rows/s (1.52 s) |
+| many-small, random refs: `Streaming` | **12,776 KiB (12.5 MiB)** | ~69k rows/s (2.89 s) |
+
+### Scale check: file size vs memory
+
+An earlier run of the csv path (no libxcsv) on the same machine, with larger and smaller files.
+Its build idled at 46.7 MiB, so compare rows within this table.
+
+| Phase | RSS | Throughput |
+| --- | --- | --- |
+| Ingest a 100 KiB csv (2,395 rows) | 68,572 KiB (67.0 MiB) | — |
+| Ingest a 146 MiB csv (3.5M rows) | 139,704 KiB (136.4 MiB) | ~769k rows/s (4.6 s) |
+| Same ingest again on the same server | 146,384 KiB (143.0 MiB) | ~804k rows/s (4.3 s) |
+| Same ingest with `MIMALLOC_PURGE_DELAY=0` | **119,144 KiB (116.4 MiB)** | ~804k rows/s |
 
 ## Findings
 
-- **The totality of one upload peaks at ~136 MiB — with the framework, allocator, Postgres client
-  and Azurite traffic included.** That is the same order of magnitude as a single idle Node.js
-  runtime process costs before it does any ingest work at all. One busy streaming ingest costs
-  about one idle Node process; the win over the Node ingest stack is the *flatness*, not the
-  absolute floor.
-- **Memory does not scale with file size.** A 146 MiB file and a 100 KiB file run through the same
-  ~68 MiB of pipeline machinery; the difference between their peaks (67 → 136 MiB) is not buffering
-  — it is allocation churn retention (below). Live buffers at any instant are a few MiB at most:
-  ~1.5 MiB of pipeline buffers + framework + connection state.
-- **The growth that remains is allocator churn retention, not buffering.** The parser clones one
-  `ByteRecord` per row (~3 allocations × 3.5M rows). mimalloc's own stats show the arenas
-  committed up to 180 MiB across the run and purged 177 MiB of it — freed pages sitting in
-  thread-local arenas waiting to be reused, decaying back over tens of seconds of idle.
-  `MIMALLOC_PURGE_DELAY=0` returns them eagerly and trims ~20 MiB off the peak for free.
-- **The xlsx path is cheap.** Conversion, tee-to-blob and COPY in one pass peak ~99 MiB for a
-  300k-row workbook; the seekable range reader costs one HTTP GET per 256 KiB (and one per seek —
-  libxcsv does a handful at open, then reads sequentially).
-- **Back-pressure behaves as designed.** Slow Postgres → record channel fills → parser stops
-  draining → chunk channel (cap 1) blocks the pump/conversion → the upload source slows. Nothing
-  queues up unbounded anywhere in between.
+- **`Streaming` makes xlsx as cheap as csv.** Run peaks with `Streaming` are 103–111 MiB against
+  117–127 MiB for the csv of the same data. `InMemory` adds the string table on top: ~194–197 MiB
+  more for strings-heavy and ~51–54 MiB more for many-small. With `Streaming`, memory depends on
+  how *many* strings there are (4 bytes each), never on how large they are. Conversion alone
+  sits at ~12.5 MiB for every workbook.
+- **What `Streaming` costs depends on the access pattern.** For strided access there's no cost (strings-heavy
+  0.41 vs 0.33 s converting, the same end to end; many-small slightly faster). Random refs to
+  tiny strings cost ~1.9x in conversion (2.89 vs 1.52 s), and because many-small's ingest is
+  dominated by conversion, that shows end to end too (3.39 vs 1.67 s). Times were stable: within
+  ~0.05 s across runs.
+- **xlsx ingests are slower than csv because of the tee, not the conversion.** strings-heavy converts in
+  ~0.4 s, but its ingest also writes the full 103 MB converted CSV back to Azurite. The csv path
+  pays that same transfer as its upload instead (2.54 s), so end to end the two come out close:
+  2.75 s for xlsx `Streaming` vs 3.41 s for csv.
+- **File size doesn't move memory much.** A 100 KiB and a 146 MiB csv run through the same
+  pipeline machinery; the gap between their peaks (67 → 136 MiB) is allocator retention, not
+  buffering. Live buffers at any instant are a few MiB.
+- **The remaining growth is mimalloc holding freed pages.** The parser clones one `ByteRecord` per
+  row. mimalloc keeps the freed pages in thread-local arenas for reuse and hands them back over
+  tens of seconds. `MIMALLOC_PURGE_DELAY=0` returns them eagerly and takes ~20 MiB off the peak at
+  no throughput cost. The same retention is why the csv path, which never touches libxcsv, still
+  peaks around 120 MiB.
 
-(The `big.xlsx` above uses inline strings, so it has no shared-string table and the strategy
-doesn't matter for it. The next section covers workbooks that do have one.)
+### The spill file and tmpfs
 
-## Shared strings: in-memory vs streaming (libxcsv 0.3.0)
+The spill file lives in the OS page cache, not in the process, which is why it doesn't show up in
+RSS. On a disk-backed temp directory those pages are reclaimable. On `tmpfs` they're RAM, and in a
+pod they count against its memory limit, so the saving goes away.
 
-Most real `.xlsx` files store text cells in one shared table (`xl/sharedStrings.xml`), referenced
-by index. Before libxcsv 0.3.0 that table was loaded whole into memory, which made it the one part
-of the pipeline whose memory grew with the input: a workbook with 200 MB of unique strings cost
-~200 MB of RSS no matter how carefully everything else streamed.
-
-libxcsv 0.3.0 adds `SharedStringsMode::Streaming`. The table is decoded once and its strings are
-written to a self-deleting temp file. Only a 4-byte offset per string stays in memory, and each
-lookup seeks into the file and reads the string, served from a 16 KiB read-ahead window when
-nearby. The pipeline uses it by default: `pg_copy::Config::shared_strings`, set in
-`Config::defaults`. `SharedStringsMode::InMemory` restores the old behaviour.
-
-Where the shared-string strategy sits in the process. Only the conversion step changes; upload,
-tee, parse and COPY are identical for both strategies:
-
-```
-csv:    upload csv ──▶ azure ──range GETs──▶ parser ──▶ COPY
-
-xlsx:   upload xlsx ──▶ azure ──range GETs──▶ libxcsv ──┬──▶ tee: stage {name}.csv ──▶ azure
-                                                │       └──▶ parser ──▶ COPY
-                                                ▼
-                                     shared strings:
-                                       InMemory:  whole table in RAM
-                                       Streaming: temp file + 4 B/string index
-```
-
-### Method
-
-- Apple M3 Pro, macOS 26.0.1, release build, mimalloc. Azurite and Postgres run as pods in the
-  local colima k3s cluster (`development` namespace), reached through `kubectl port-forward`
-  (Azurite on `9991`, Postgres on `5432`). That is a different setup from [Results](#results)
-  (Linux, Azurite on loopback, Postgres over LAN), so compare rows within these tables, not
-  against the original profile.
-- Workbooks generated with libxcsv's `gen_xlsx` example (see [Reproducing](#reproducing-the-shared-string-bench)):
-
-  | Profile | Shared strings | Sheet | `.xlsx` | Converted `.csv` |
-  | --- | --- | --- | --- | --- |
-  | strings-heavy | 200,000 × 1 KiB (~200 MB) | 50,000 rows × 4 cols; cols 0 and 2 are strings, 1 and 3 numbers | 2.3 MB (random refs: 2.5 MB) | 102.9 MB |
-  | many-small | 1,000,000 × 24 B | 200,000 rows × 8 cols, all strings | 9.0 MB (random refs: 14.1 MB) | 35.2 MB |
-
-  Each comes in a strided variant and a `--random-refs` variant (strings referenced in
-  pseudo-random order, the worst case for on-demand lookups).
-- Three paths per profile, all ingesting the same rows with the same header:
-  - **csv**: the workbook's own converted CSV (made with `xcsv export`), uploaded as `.csv`. This
-    path never touches libxcsv and writes no second blob. It is the baseline.
-  - **xlsx `InMemory`** and **xlsx `Streaming`**: the workbook, uploaded as `.xlsx`. Two release
-    binaries, identical except for the `shared_strings` default.
-- `chuds.name` is `varchar(255)`, so strings-heavy maps a numeric column (column 1) into it. The
-  conversion still resolves every 1 KiB string cell, since it converts the whole sheet and tees
-  it to blob storage; only the COPY payload is smaller. many-small maps column 0.
-- For every run: start a fresh server, wait 0.5 s, read idle RSS, then sample RSS every 100 ms
-  with `ps -o rss=`. **Upload peak** is the highest RSS during `POST /api/upload`. **Run peak**
-  is the highest RSS over the whole run (upload + conversion + tee + parse + COPY); it was always
-  reached during ingest. **Ingest** runs from `POST /api/ingest` to the `completed` status.
-- Three runs per profile and path; the summary shows medians. Every run copied exactly the
-  expected rows into `chuds` (checked with `count(*)` before and after); bench rows were deleted
-  afterwards.
-
-### Results: full process (csv vs xlsx `InMemory` vs xlsx `Streaming`)
-
-Medians of three runs. "Above idle" is the median of each run's run peak minus its own idle.
-
-| Profile | Path / strategy | Upload file | Idle | Upload peak | Run peak | Above idle | Upload | Ingest | Total | Rows/s (ingest) |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| strings-heavy | csv upload (no libxcsv) | 102.9 MB | 22.3 MiB | 32.0 MiB | 40.2 MiB | 17.9 MiB | 5.74 s | 1.97 s | 7.71 s | ~25.4k |
-|  | xlsx, libxcsv 0.3.0 `InMemory` | 2.3 MB | 22.2 MiB | 31.1 MiB | 234.7 MiB | 212.5 MiB | 0.35 s | 5.83 s | 6.19 s | ~8.6k |
-|  | xlsx, libxcsv 0.3.0 `Streaming` | 2.3 MB | 22.3 MiB | 30.2 MiB | **36.1 MiB** | **13.8 MiB** | 0.34 s | 5.30 s | 5.70 s | ~9.4k |
-| strings-heavy, random refs | csv upload (no libxcsv) | 102.9 MB | 22.3 MiB | 30.3 MiB | 41.3 MiB | 19.0 MiB | 5.38 s | 1.96 s | 7.57 s | ~25.5k |
-|  | xlsx, libxcsv 0.3.0 `InMemory` | 2.5 MB | 22.2 MiB | 30.5 MiB | 235.1 MiB | 215.8 MiB | 0.36 s | 5.57 s | 5.93 s | ~9.0k |
-|  | xlsx, libxcsv 0.3.0 `Streaming` | 2.5 MB | 22.3 MiB | 30.3 MiB | **36.1 MiB** | **13.9 MiB** | 0.33 s | 5.59 s | 5.92 s | ~8.9k |
-| many-small | csv upload (no libxcsv) | 35.2 MB | 22.3 MiB | 32.3 MiB | 39.8 MiB | 17.6 MiB | 2.27 s | 0.80 s | 3.02 s | ~250.0k |
-|  | xlsx, libxcsv 0.3.0 `InMemory` | 9.0 MB | 22.2 MiB | 30.4 MiB | 99.7 MiB | 80.5 MiB | 0.65 s | 2.60 s | 3.25 s | ~76.9k |
-|  | xlsx, libxcsv 0.3.0 `Streaming` | 9.0 MB | 17.3 MiB | 26.5 MiB | **43.6 MiB** | **26.3 MiB** | 0.76 s | 3.12 s | 3.87 s | ~64.1k |
-| many-small, random refs | csv upload (no libxcsv) | 35.2 MB | 17.5 MiB | 25.4 MiB | 40.3 MiB | 23.7 MiB | 2.46 s | 1.01 s | 3.79 s | ~198.0k |
-|  | xlsx, libxcsv 0.3.0 `InMemory` | 14.1 MB | 22.2 MiB | 30.2 MiB | 96.4 MiB | 74.2 MiB | 1.43 s | 5.00 s | 6.43 s | ~40.0k |
-|  | xlsx, libxcsv 0.3.0 `Streaming` | 14.1 MB | 19.8 MiB | 25.8 MiB | **41.8 MiB** | **21.8 MiB** | 1.20 s | 3.76 s | 4.97 s | ~53.2k |
-
-### Results: libxcsv conversion alone
-
-The exact same workbooks through libxcsv 0.3.0's `bench_convert` example: conversion only, output
-discarded, no network. Peak RSS from `/usr/bin/time -l` (whole process). Medians of three runs.
-
-| Profile | `InMemory` | `Streaming` |
-| --- | --- | --- |
-| strings-heavy | 0.30 s / 208.8 MB | 0.46 s / **7.9 MB** |
-| strings-heavy, random refs | 0.31 s / 208.8 MB | 0.43 s / **7.9 MB** |
-| many-small | 1.22 s / 61.6 MB | 1.23 s / **12.7 MB** |
-| many-small, random refs | 1.60 s / 61.6 MB | 2.78 s / **12.7 MB** |
-
-### Findings
-
-- **With `Streaming`, an xlsx ingest costs the same memory as ingesting its CSV directly.** Run
-  peaks: strings-heavy 36.1 MiB (xlsx `Streaming`) vs 40.2 MiB (csv); many-small 43.6 MiB vs
-  39.8 MiB. `InMemory` adds the table on top: 234.7 MiB for strings-heavy (~195 MiB more than
-  csv) and 99.7 MiB for many-small. The streaming peak depends on how many strings there are
-  (4 bytes each, so 1M strings is a 4 MB index), never on how large they are.
-- **The upload phase is the same for every path** (25–32 MiB peak). The strategy only matters
-  once conversion starts.
-- **Between the two strategies, the timing differences are within this setup's noise.** The same
-  configuration varied a lot between batches: many-small with random refs in `InMemory` took a
-  median 2.74 s in the first batch and 5.00 s in the second (see [Raw runs](#raw-runs)). Memory
-  was stable across runs and batches; only the memory result is solid here. The libxcsv-alone
-  numbers, with no network involved, show the real conversion cost of `Streaming`: none for
-  strided access, ~1.5x for 1 KiB strings, ~1.7x for random refs to tiny strings.
-- **Over the whole process, conversion is not the bottleneck.** An xlsx ingest also writes the
-  full converted CSV back to blob storage (the tee), which the csv path doesn't. strings-heavy
-  tees 103 MB through the port-forward at ~18–19 MB/s, the same rate the csv path uploads at
-  (103 MB in ~5.7 s). So a small xlsx upload plus a slow ingest roughly cancels out a large csv
-  upload plus a fast ingest: strings-heavy totals 5.7–6.2 s as xlsx vs 7.7 s as csv; many-small
-  totals 3.3–3.9 s as xlsx vs 3.0 s as csv.
-- **The spill file lives in the OS page cache, not in the process.** Those pages are reclaimable
-  under memory pressure and don't count toward process RSS, unless the temp directory is
-  RAM-backed (`tmpfs`, common for `/tmp` in containers). Then the spilled strings count against
-  the pod's memory again and the saving disappears. Check the pod's `/tmp` before relying on these
-  numbers in k3s; libxcsv's `SpillFile::new_in(dir)` points the spill at a disk-backed volume.
-
-### Raw runs
-
-Every run behind the tables above, in run order. RSS in KiB, times in seconds.
-
-<details>
-<summary>Full process, second batch (canonical): 36 runs, csv / <code>InMemory</code> / <code>Streaming</code>, per-phase peaks</summary>
-
-| Profile | Path / strategy | Run | Idle KiB | Upload peak KiB | Ingest peak KiB | Upload s | Ingest s | Rows | Copied |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| strings-heavy | csv upload (no libxcsv) | 1 | 22,800 | 26,944 | 41,136 | 5.72 | 1.74 | 50,000 | 50,000 |
-| strings-heavy | csv upload (no libxcsv) | 2 | 22,816 | 33,072 | 42,976 | 5.74 | 1.97 | 50,000 | 50,000 |
-| strings-heavy | csv upload (no libxcsv) | 3 | 22,816 | 32,720 | 40,688 | 6.15 | 2.31 | 50,000 | 50,000 |
-| strings-heavy | xlsx, libxcsv 0.3.0 `InMemory` | 1 | 22,768 | 30,832 | 240,352 | 0.35 | 5.98 | 50,000 | 50,000 |
-| strings-heavy | xlsx, libxcsv 0.3.0 `InMemory` | 2 | 22,752 | 31,840 | 238,224 | 0.22 | 4.99 | 50,000 | 50,000 |
-| strings-heavy | xlsx, libxcsv 0.3.0 `InMemory` | 3 | 22,752 | 32,192 | 242,432 | 0.36 | 5.83 | 50,000 | 50,000 |
-| strings-heavy | xlsx, libxcsv 0.3.0 `Streaming` | 1 | 22,816 | 30,464 | 35,760 | 0.34 | 5.16 | 50,000 | 50,000 |
-| strings-heavy | xlsx, libxcsv 0.3.0 `Streaming` | 2 | 22,816 | 30,928 | 39,232 | 0.40 | 5.30 | 50,000 | 50,000 |
-| strings-heavy | xlsx, libxcsv 0.3.0 `Streaming` | 3 | 22,832 | 32,160 | 36,960 | 0.33 | 5.48 | 50,000 | 50,000 |
-| strings-heavy, random refs | csv upload (no libxcsv) | 1 | 22,848 | 31,040 | 40,912 | 5.72 | 1.96 | 50,000 | 50,000 |
-| strings-heavy, random refs | csv upload (no libxcsv) | 2 | 22,800 | 32,240 | 42,304 | 5.38 | 1.95 | 50,000 | 50,000 |
-| strings-heavy, random refs | csv upload (no libxcsv) | 3 | 17,280 | 26,848 | 43,248 | 5.16 | 2.41 | 50,000 | 50,000 |
-| strings-heavy, random refs | xlsx, libxcsv 0.3.0 `InMemory` | 1 | 19,792 | 28,960 | 240,752 | 0.58 | 4.73 | 50,000 | 50,000 |
-| strings-heavy, random refs | xlsx, libxcsv 0.3.0 `InMemory` | 2 | 22,752 | 32,096 | 248,048 | 0.31 | 5.80 | 50,000 | 50,000 |
-| strings-heavy, random refs | xlsx, libxcsv 0.3.0 `InMemory` | 3 | 22,752 | 31,280 | 239,072 | 0.36 | 5.57 | 50,000 | 50,000 |
-| strings-heavy, random refs | xlsx, libxcsv 0.3.0 `Streaming` | 1 | 22,800 | 31,056 | 36,960 | 0.33 | 5.59 | 50,000 | 50,000 |
-| strings-heavy, random refs | xlsx, libxcsv 0.3.0 `Streaming` | 2 | 22,816 | 31,280 | 37,072 | 0.33 | 5.07 | 50,000 | 50,000 |
-| strings-heavy, random refs | xlsx, libxcsv 0.3.0 `Streaming` | 3 | 15,600 | 24,720 | 36,656 | 0.55 | 6.00 | 50,000 | 50,000 |
-| many-small | csv upload (no libxcsv) | 1 | 22,816 | 33,072 | 39,984 | 1.87 | 0.80 | 200,000 | 200,000 |
-| many-small | csv upload (no libxcsv) | 2 | 22,800 | 33,264 | 41,760 | 2.43 | 0.81 | 200,000 | 200,000 |
-| many-small | csv upload (no libxcsv) | 3 | 22,800 | 29,584 | 40,800 | 2.27 | 0.75 | 200,000 | 200,000 |
-| many-small | xlsx, libxcsv 0.3.0 `InMemory` | 1 | 19,632 | 31,136 | 102,064 | 0.55 | 2.40 | 200,000 | 200,000 |
-| many-small | xlsx, libxcsv 0.3.0 `InMemory` | 2 | 22,768 | 32,032 | 112,384 | 0.65 | 2.60 | 200,000 | 200,000 |
-| many-small | xlsx, libxcsv 0.3.0 `InMemory` | 3 | 22,768 | 26,656 | 90,912 | 0.68 | 2.72 | 200,000 | 200,000 |
-| many-small | xlsx, libxcsv 0.3.0 `Streaming` | 1 | 22,816 | 27,104 | 42,576 | 0.76 | 2.51 | 200,000 | 200,000 |
-| many-small | xlsx, libxcsv 0.3.0 `Streaming` | 2 | 17,696 | 27,872 | 44,672 | 0.75 | 3.12 | 200,000 | 200,000 |
-| many-small | xlsx, libxcsv 0.3.0 `Streaming` | 3 | 16,208 | 25,120 | 45,600 | 1.09 | 3.43 | 200,000 | 200,000 |
-| many-small, random refs | csv upload (no libxcsv) | 1 | 14,832 | 25,264 | 41,312 | 2.88 | 0.91 | 200,000 | 200,000 |
-| many-small, random refs | csv upload (no libxcsv) | 2 | 17,936 | 26,032 | 42,208 | 2.46 | 1.01 | 200,000 | 200,000 |
-| many-small, random refs | csv upload (no libxcsv) | 3 | 22,800 | 30,656 | 35,616 | 2.37 | 1.85 | 200,000 | 200,000 |
-| many-small, random refs | xlsx, libxcsv 0.3.0 `InMemory` | 1 | 22,768 | 30,944 | 98,720 | 1.29 | 4.05 | 200,000 | 200,000 |
-| many-small, random refs | xlsx, libxcsv 0.3.0 `InMemory` | 2 | 22,816 | 32,512 | 104,432 | 1.43 | 5.00 | 200,000 | 200,000 |
-| many-small, random refs | xlsx, libxcsv 0.3.0 `InMemory` | 3 | 17,584 | 25,264 | 93,424 | 1.61 | 5.24 | 200,000 | 200,000 |
-| many-small, random refs | xlsx, libxcsv 0.3.0 `Streaming` | 1 | 17,504 | 25,936 | 42,832 | 1.32 | 3.65 | 200,000 | 200,000 |
-| many-small, random refs | xlsx, libxcsv 0.3.0 `Streaming` | 2 | 20,256 | 26,448 | 42,560 | 1.20 | 3.76 | 200,000 | 200,000 |
-| many-small, random refs | xlsx, libxcsv 0.3.0 `Streaming` | 3 | 22,816 | 26,768 | 43,952 | 1.18 | 4.02 | 200,000 | 200,000 |
-
-</details>
-
-<details>
-<summary>Full process, first batch: 24 runs, <code>InMemory</code> / <code>Streaming</code>, run peak only</summary>
-
-The first batch recorded one peak per run (upload + ingest together), shown here as the ingest
-peak; it had no csv baseline.
-
-| Profile | Path / strategy | Run | Idle KiB | Upload peak KiB | Ingest peak KiB | Upload s | Ingest s | Rows | Copied |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| strings-heavy | xlsx, `InMemory` | 1 | 22,768 | — | 242,704 | 0.81 | 4.83 | 50,000 | 50,000 |
-| strings-heavy | xlsx, `InMemory` | 2 | 22,752 | — | 248,576 | 0.31 | 4.55 | 50,000 | 50,000 |
-| strings-heavy | xlsx, `InMemory` | 3 | 22,768 | — | 250,448 | 0.30 | 4.80 | 50,000 | 50,000 |
-| strings-heavy | xlsx, `Streaming` | 1 | 22,832 | — | 45,104 | 0.41 | 4.83 | 50,000 | 50,000 |
-| strings-heavy | xlsx, `Streaming` | 2 | 22,800 | — | 46,192 | 0.36 | 4.61 | 50,000 | 50,000 |
-| strings-heavy | xlsx, `Streaming` | 3 | 22,832 | — | 46,256 | 0.26 | 5.20 | 50,000 | 50,000 |
-| strings-heavy, random refs | xlsx, `InMemory` | 1 | 22,768 | — | 249,856 | 0.32 | 4.88 | 50,000 | 50,000 |
-| strings-heavy, random refs | xlsx, `InMemory` | 2 | 22,768 | — | 248,080 | 0.53 | 4.77 | 50,000 | 50,000 |
-| strings-heavy, random refs | xlsx, `InMemory` | 3 | 22,752 | — | 248,384 | 0.55 | 5.19 | 50,000 | 50,000 |
-| strings-heavy, random refs | xlsx, `Streaming` | 1 | 22,800 | — | 46,512 | 0.33 | 4.70 | 50,000 | 50,000 |
-| strings-heavy, random refs | xlsx, `Streaming` | 2 | 22,816 | — | 38,560 | 0.33 | 5.10 | 50,000 | 50,000 |
-| strings-heavy, random refs | xlsx, `Streaming` | 3 | 22,848 | — | 36,656 | 0.49 | 5.13 | 50,000 | 50,000 |
-| many-small | xlsx, `InMemory` | 1 | 18,432 | — | 93,312 | 0.75 | 2.46 | 200,000 | 200,000 |
-| many-small | xlsx, `InMemory` | 2 | 22,768 | — | 91,424 | 0.64 | 2.68 | 200,000 | 200,000 |
-| many-small | xlsx, `InMemory` | 3 | 22,752 | — | 98,144 | 0.70 | 2.71 | 200,000 | 200,000 |
-| many-small | xlsx, `Streaming` | 1 | 22,800 | — | 44,848 | 0.76 | 2.51 | 200,000 | 200,000 |
-| many-small | xlsx, `Streaming` | 2 | 22,832 | — | 43,920 | 0.61 | 2.70 | 200,000 | 200,000 |
-| many-small | xlsx, `Streaming` | 3 | 22,832 | — | 44,256 | 0.68 | 2.46 | 200,000 | 200,000 |
-| many-small, random refs | xlsx, `InMemory` | 1 | 17,728 | — | 93,760 | 1.13 | 2.74 | 200,000 | 200,000 |
-| many-small, random refs | xlsx, `InMemory` | 2 | 22,768 | — | 99,520 | 1.12 | 2.54 | 200,000 | 200,000 |
-| many-small, random refs | xlsx, `InMemory` | 3 | 22,752 | — | 97,040 | 0.84 | 3.14 | 200,000 | 200,000 |
-| many-small, random refs | xlsx, `Streaming` | 1 | 22,800 | — | 43,600 | 1.07 | 3.26 | 200,000 | 200,000 |
-| many-small, random refs | xlsx, `Streaming` | 2 | 22,832 | — | 43,520 | 1.11 | 3.29 | 200,000 | 200,000 |
-| many-small, random refs | xlsx, `Streaming` | 3 | 22,800 | — | 43,088 | 1.14 | 3.21 | 200,000 | 200,000 |
-
-</details>
-
-<details>
-<summary>libxcsv alone: 24 runs (elapsed / peak RSS)</summary>
-
-| Profile | Strategy | Run 1 | Run 2 | Run 3 |
-| --- | --- | --- | --- | --- |
-| strings-heavy | `InMemory` | 0.36 s / 208.7 MB | 0.30 s / 208.9 MB | 0.30 s / 208.8 MB |
-| strings-heavy | `Streaming` | 0.53 s / 7.9 MB | 0.46 s / 7.9 MB | 0.44 s / 7.9 MB |
-| strings-heavy, random refs | `InMemory` | 0.32 s / 208.8 MB | 0.30 s / 208.9 MB | 0.31 s / 208.8 MB |
-| strings-heavy, random refs | `Streaming` | 0.42 s / 7.9 MB | 0.45 s / 7.9 MB | 0.43 s / 7.9 MB |
-| many-small | `InMemory` | 1.18 s / 61.6 MB | 1.25 s / 61.6 MB | 1.22 s / 61.6 MB |
-| many-small | `Streaming` | 1.23 s / 12.7 MB | 1.19 s / 12.7 MB | 1.24 s / 12.7 MB |
-| many-small, random refs | `InMemory` | 1.54 s / 61.6 MB | 1.60 s / 61.6 MB | 1.83 s / 61.5 MB |
-| many-small, random refs | `Streaming` | 2.74 s / 12.7 MB | 2.81 s / 13.2 MB | 2.78 s / 12.7 MB |
-
-</details>
+libxcsv spills to `std::env::temp_dir()`. On the bench machine `/tmp` is `tmpfs`, so the ~200 MB
+of strings-heavy strings sat in RAM during the `Streaming` runs even though the process RSS was
+105 MiB. Before relying on these numbers in k3s, check the pod's `/tmp`; point the spill at a
+disk-backed volume with `SpillFile::new_in(dir)` if it's `tmpfs`.
 
 ## Caveats and limits
 
-- **The converted csv blob commits before the COPY outcome is known.** If the COPY fails, the
-  converted CSV is still committed (it is valid data — a cache of the conversion, not an ingest
-  side effect that needs rolling back). An aborted conversion leaves uncommitted blocks for the
-  service to garbage-collect, same as abandoned uploads.
-- **Run status is in-memory.** `task::background` + a process-local registry: a restart loses
-  history and in-flight work. The queue is the production path when that matters (the doc's
-  warning about background work applies verbatim).
-- **libxcsv's shared strings are spilled to a temp file** (`SharedStringsMode::Streaming`). Memory
-  still grows with the *number* of unique strings (4 bytes each), not their size. The spill goes
-  to the system temp directory; if that is `tmpfs` in a pod, the saving disappears (see the
-  shared-strings findings above).
-- **Same 12.5 GiB ceiling per blob** as the upload path (50,000 × 256 KiB blocks).
-- **tokio channels have no rendezvous mode** — capacity 1 is the smallest buffer, used where
-  ingestr used a rendezvous.
-- **Chuds is a stand-in table.** The job payload's column mapping drives the COPY column list;
-  Postgres validates targets (an unknown column fails the COPY and rolls back — covered by a test).
+- **The converted CSV commits before the COPY outcome is known.** If the COPY fails, the CSV blob
+  stays. It's valid data (a cached conversion), not a side effect to roll back. An aborted
+  conversion leaves uncommitted blocks for the service to garbage-collect.
+- **Run status is in memory.** A restart loses history and in-flight work. Use the queue when that
+  matters.
+- **12.5 GiB per blob**, the same ceiling as uploads (50,000 × 256 KiB blocks).
+- **`chuds` is a stand-in table.** The job's column mapping drives the COPY column list, and
+  Postgres validates it: an unknown column fails the COPY and rolls back.
 
-## Optimization paths (later)
+## Optimization paths
 
-In rough order of value. The theme: today the pipeline is *bounded*-alloc, not *zero*-alloc —
-steady-state still allocates per row/chunk, and mimalloc turns that churn into transient RSS.
+In rough order of value. Today the pipeline's allocations are *bounded*, not *zero*: steady state still allocates per
+row and per chunk, and mimalloc turns that churn into transient RSS.
 
-1. **Move row encoding onto the parser thread.** The parser owns the record; `transform::encode_row`
-   could run there and the record channel would carry finished COPY text lines (`Bytes`) instead of
-   cloned `ByteRecord`s. Removes the per-row clone *and* one memcpy per row, and the async side
-   reduces to flushing bytes into COPY. The header message would carry the resolved mapping.
-2. **A record/chunk ring instead of clone-per-row.** A fixed pool of `cap + 1` reusable
-   `ByteRecord`s that the parser refills and the consumer returns — bounded, zero steady-state
-   allocation, no channel type changes.
-3. **Two-slot ring for staged blocks** (from the upload doc's "how close to zero-alloc" section):
-   recycle the 256 KiB slot buffers between in-flight `PutBlock` requests instead of one
-   allocation per block; also generates block ids at commit time and drops the `staged` vector.
-4. **Zero-copy pump.** The csv pump currently `Bytes::copy_from_slice`s each 256 KiB range out of
-   the blocking reader. An async range-download stream (like ingestr's) could hand the response
-   body's own `Bytes` to the parser via a ring-backed `Read` — no copies on the csv path.
-5. **Allocator policy as a deployment knob.** `MIMALLOC_PURGE_DELAY=0` measured **119 MiB vs
-   140 MiB** peak on the same run — decide the default per environment (purge eagerly in
-   memory-constrained pods, lazily for throughput).
-6. **Tune libxcsv's buffers** for the xlsx path (3 × 256 KiB defaults → 64 KiB) if RSS matters more
-   than conversion throughput. The shared-string table already streams; its remaining cost is the
-   4-byte-per-string index (see caveats).
-7. **Pick the shared-string spill location per deployment.** In pods with a `tmpfs` `/tmp`, install
-   a `StreamingSharedStrings` built on `SpillFile::new_in(<disk-backed volume>)` via
-   `Workbook::with_shared_strings` so the spill stays out of the pod's memory.
+1. **Spill shared strings to disk in deployment.** If the pod's `/tmp` is `tmpfs`, build a
+   `StreamingSharedStrings` on `SpillFile::new_in(<disk-backed volume>)` and install it with
+   `Workbook::with_shared_strings`. Without this, `Streaming` saves RSS but not RAM.
+2. **Encode rows on the parser thread.** Send finished COPY lines (`Bytes`) over the record channel
+   instead of cloned `ByteRecord`s: no per-row clone, one less copy per row.
+3. **Reuse records instead of cloning them.** A fixed pool of `cap + 1` `ByteRecord`s that the
+   parser refills and the consumer returns: zero steady-state allocation.
+4. **Recycle staged block buffers** between in-flight `PutBlock`s instead of allocating one per
+   block (see the upload doc).
+5. **Zero-copy csv pump.** Hand the range response's own `Bytes` to the parser instead of copying
+   each 256 KiB range out of the blocking reader.
+6. **Make allocator purging a deployment setting.** `MIMALLOC_PURGE_DELAY=0` took the peak from
+   136 to 116 MiB at the same throughput; purge eagerly in memory-constrained pods.
+7. **Shrink libxcsv's buffers** (3 × 256 KiB → 64 KiB) if RSS matters more than conversion speed.
 
 ## Reproducing
 
-```sh
-cargo build --release && target/release/laravel-rs &    # .env → Azurite + Postgres
-PID=$(pgrep -x laravel-rs | head -1)
-
-# peak sampler for a phase (write running max to a file)
-( max=0; while [ -f /tmp/sampling ]; do rss=$(ps -o rss= -p $PID) || break
-    [ "${rss:-0}" -gt "$max" ] && max=$rss; sleep 0.1; done; echo $max > /tmp/peak ) &
-
-# 1. upload — returns the blob path
-dd if=/dev/urandom of=big.bin bs=1M count=146        # or generate a real csv
-curl -F "file=@big.csv;type=text/csv" "http://127.0.0.1:8000/api/upload/contract-42?type=csv"
-
-# 2. ingest — returns 202 + ingest id, worker runs in the background
-curl -s -X POST -H 'Content-Type: application/json' -d '{
-  "blob": "<blob path from step 1>",
-  "job": {
-    "tenantId": "t", "fileUploadId": "u", "fileId": "f",
-    "targetTable": "chuds", "entityTargetColumns": ["name"],
-    "columns": [{ "source": "name", "target": "name" }]
-  }
-}' http://127.0.0.1:8000/api/ingest
-
-# 3. poll
-curl http://127.0.0.1:8000/api/ingest/<ingest_id>     # NDJSON tail + status + stats
-```
-
-The e2e suite covers the whole flow against Azurite and a real Postgres:
+Bench workbooks and conversion alone, from a libxcsv checkout at 0.3.0:
 
 ```sh
-cargo test --test ingest        # csv + xlsx + failure paths, asserts chuds rows
-```
-
-## Reproducing the shared-string bench
-
-```sh
-# Workbooks, from a libxcsv checkout (0.3.0)
-cargo build --release --examples
+cargo build --release --examples && cargo build --release
 G=target/release/examples/gen_xlsx
 $G --rows 50000  --cols 4 --strings 200000  --cell-bytes 1024 --string-every 2 [--random-refs] --out strings-heavy.xlsx
 $G --rows 200000 --cols 8 --strings 1000000 --cell-bytes 24   --string-every 1 [--random-refs] --out many-small.xlsx
 
-# libxcsv alone, same workbooks
-/usr/bin/time -l target/release/examples/bench_convert strings-heavy.xlsx [--stream]
-
-# Full pipeline: Azurite + Postgres from the k3s development namespace
-colima start k3s
-kubectl -n development port-forward svc/azurite 9991:10000 &
-kubectl -n development port-forward svc/postgres 5432:5432 &
-cargo build --release && target/release/laravel-rs serve
-
-# csv baseline: the workbook's own converted csv, uploaded with ?type=csv
-target/release/xcsv strings-heavy.xlsx export -o strings-heavy-csv/   # from the libxcsv checkout
+target/release/examples/bench_convert strings-heavy.xlsx [--stream]   # wrap in a max-RSS timer
+target/release/xcsv strings-heavy.xlsx export -o strings-heavy-csv/  # csv baseline
 ```
 
-The workbook's header row is its first shared strings (`str_00000000_aaaa…`), so the ingest job
-maps that exact header text to `name`: column 0 for many-small, column 1 (numeric) for
-strings-heavy. Then upload, ingest and poll as in [Reproducing](#reproducing), with a fresh server
-per run: read RSS once before the upload (idle), keep the max during the upload (upload peak), and
-keep the max until the ingest completes (run peak). To measure `InMemory`, change
-`shared_strings` in `pg_copy::Config::defaults` and rebuild.
+Full pipeline, with the k3s cluster running (Azurite and Postgres are reachable on loopback
+through their LoadBalancer services):
+
+```sh
+cargo build --release && target/release/laravel-rs serve
+
+# 1. upload: returns the blob path
+curl -F "file=@strings-heavy.xlsx" "http://127.0.0.1:8000/api/upload/bench?type=xlsx"
+
+# 2. ingest: 202 + ingest id, runs in the background
+curl -s -X POST -H 'Content-Type: application/json' -d '{
+  "blob": "<blob from step 1>",
+  "job": {
+    "tenantId": "t", "fileUploadId": "u", "fileId": "f",
+    "targetTable": "chuds", "entityTargetColumns": ["name"],
+    "columns": [{ "source": "<header text>", "target": "name" }]
+  }
+}' http://127.0.0.1:8000/api/ingest/
+
+# 3. poll until "completed": status, rows, duration_ms, peak_rss_kib
+curl http://127.0.0.1:8000/api/ingest/<ingest_id>
+```
+
+The header row is made of shared strings (`str_00000000_aaaa…`), so `source` must be that exact
+text: column 0 for many-small, column 1 for strings-heavy. Use a fresh server per run, read
+`VmRSS` from `/proc/<pid>/status` before the upload (idle) and keep the max until the ingest
+completes (run peak). To measure `InMemory`, set `shared_strings` in `pg_copy::Config::defaults`
+to `SharedStringsMode::InMemory` and rebuild.
+
+The e2e suite covers the same flow against Azurite and a real Postgres:
+
+```sh
+cargo test --test ingest
+```
